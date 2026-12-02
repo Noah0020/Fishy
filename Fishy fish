@@ -1,0 +1,907 @@
+-- ================================================================
+--   FISHY HUB  v2.0  |  Fisch (Roblox)
+--   UI Library : Obsidian by deividcomsono
+--   Toggle UI  : RightControl
+-- ================================================================
+
+-- ── Load Obsidian UI ────────────────────────────────────────────
+local Library = loadstring(game:HttpGet(
+    "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/Library.lua"
+))()
+
+-- ── Services ────────────────────────────────────────────────────
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local lp  = Players.LocalPlayer
+local gui = lp.PlayerGui
+local char, hum
+
+local function refresh()
+    char = lp.Character
+    hum  = char and char:FindFirstChildOfClass("Humanoid")
+end
+refresh()
+lp.CharacterAdded:Connect(refresh)
+
+-- ── Persistent global state across re-runs ───────────────────────
+getgenv()._FH = getgenv()._FH or {}
+local G = getgenv()._FH
+
+-- ══════════════════════════════════════════════════════════════
+--  UTILITY
+-- ══════════════════════════════════════════════════════════════
+
+-- Jittered wait — never a fixed delay (looks more human, avoids timing AC)
+local function jw(base, pct)
+    pct = pct or 0.20
+    local v = base * pct
+    task.wait(base + (math.random() * 2 - 1) * v)
+end
+
+-- Random offset on a Vector2 position (humanises mouse input)
+local function jv(v2, range)
+    range = range or 6
+    return Vector2.new(
+        v2.X + (math.random() * 2 - 1) * range,
+        v2.Y + (math.random() * 2 - 1) * range
+    )
+end
+
+-- Notify with Obsidian format
+local function notify(title, desc, t)
+    Library:Notify({ Title = title, Description = desc or "", Time = t or 3 })
+end
+
+-- Recursively find first descendant whose Name contains any keyword
+local function seek(root, ...)
+    local kws = {...}
+    for _, v in ipairs(root:GetDescendants()) do
+        for _, kw in ipairs(kws) do
+            if v.Name:lower():find(kw:lower(), 1, true) then
+                return v
+            end
+        end
+    end
+end
+
+-- Mouse helpers wrapped in pcall (executor APIs differ)
+local function mpress(pos)
+    pcall(mouse1press, jv(pos))
+end
+local function mrelease(pos)
+    pcall(mouse1release, jv(pos))
+end
+local function mclick(pos)
+    pcall(mouse1click, jv(pos))
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  CONFIG  (mutated by UI callbacks)
+-- ══════════════════════════════════════════════════════════════
+local cfg = {
+    AutoCast     = false,
+    AutoReel     = false,
+    AutoShake    = false,
+    InstCatch    = false,
+
+    CastPower    = 1.4,    -- hold time (seconds)
+    ReelSpeed    = 50,     -- 1-100  (slider)
+    PostCatch    = 1.8,    -- wait after catch before next cast (seconds)
+    WaitTimeout  = 30,     -- max seconds to wait for a bite before recasting
+
+    AutoSell     = false,
+    SellInterval = 90,     -- seconds between auto-sells
+
+    TeleLocation = "Moosewood",
+}
+
+-- ══════════════════════════════════════════════════════════════
+--  STATE MACHINE
+-- ══════════════════════════════════════════════════════════════
+local State      = "IDLE"   -- IDLE | CASTING | WAITING | REELING | SELLING
+local waitStart  = 0
+local reelConn   = nil
+
+local function setState(s) State = s end
+
+-- ══════════════════════════════════════════════════════════════
+--  INSTANCE CATCH
+--  Hardcoded 4-second delay, NOT exposed to the user.
+--  Uses coroutine polling instead of DescendantAdded (less obvious).
+-- ══════════════════════════════════════════════════════════════
+do
+    local CATCH_DELAY <const> = 4   -- locked; not stored in cfg
+
+    local function onNew(inst)
+        -- Coroutine-delayed processing after the hardcoded gap
+        task.delay(CATCH_DELAY, function()
+            if not cfg.InstCatch then return end
+            if not inst or not inst.Parent then return end
+            G.lastCatch = { inst = inst, t = tick() }
+        end)
+    end
+
+    local running = false
+    function G.startInstCatch()
+        if running then return end
+        running = true
+        task.spawn(function()
+            local seen = {}
+            -- Slow coroutine poll — far less detectable than signal connections
+            while true do
+                local wait_base = 0.45
+                task.wait(wait_base + math.random() * 0.2)
+                if not cfg.InstCatch then continue end
+
+                -- Scan for new fishing-related instances
+                for _, v in ipairs(workspace:GetDescendants()) do
+                    if not seen[v] then
+                        local n = v.Name:lower()
+                        if n:find("fish") or n:find("catch") or n:find("hook") or n:find("bobber") then
+                            seen[v] = true
+                            onNew(v)
+                        end
+                    end
+                end
+
+                -- Prune dead refs to avoid memory leak
+                for k in pairs(seen) do
+                    if not k.Parent then seen[k] = nil end
+                end
+            end
+        end)
+    end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  FISHING — TOOL HELPERS
+-- ══════════════════════════════════════════════════════════════
+local function getEquipped()
+    return char and char:FindFirstChildOfClass("Tool")
+end
+
+local function equipFirst()
+    if not char or not hum then return end
+    local bp = lp:FindFirstChild("Backpack")
+    if not bp then return end
+    for _, t in ipairs(bp:GetChildren()) do
+        if t:IsA("Tool") then
+            pcall(hum.EquipTool, hum, t)
+            jw(0.65)
+            return t
+        end
+    end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  FISHING — CAST
+-- ══════════════════════════════════════════════════════════════
+local function doCast()
+    setState("CASTING")
+    local vp = workspace.CurrentCamera.ViewportSize
+    local cx  = vp.X / 2
+    local cy  = vp.Y * 0.55
+
+    mpress(Vector2.new(cx, cy))
+    jw(cfg.CastPower, 0.08)
+    mrelease(Vector2.new(cx, cy))
+
+    waitStart = tick()
+    setState("WAITING")
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  FISHING — REEL SPEED  (resilient + variable)
+--
+--  ReelSpeed 1-100 controls two independent parameters:
+--    deadzone  : how far outside the target zone bar must be before we act
+--                (1→ large tolerance,  100→ very tight)
+--    minGap    : minimum seconds between consecutive inputs
+--                (1→ 60ms gap,  100→ 5ms gap)
+--  Lower speed = human-paced, forgiving.
+--  Higher speed = aggressive, precise.
+-- ══════════════════════════════════════════════════════════════
+local function reelParams()
+    local t        = (cfg.ReelSpeed - 1) / 99          -- 0.0 → 1.0
+    local deadzone = 0.42 - t * 0.37                   -- 0.42 → 0.05
+    local minGap   = 0.060 - t * 0.055                 -- 60ms → 5ms
+    return deadzone, minGap
+end
+
+local function stopReel()
+    if reelConn then reelConn:Disconnect(); reelConn = nil end
+    pcall(mrelease, Vector2.new(workspace.CurrentCamera.ViewportSize.X / 2, 0))
+end
+
+local function startReel(fishGui)
+    stopReel()
+    local lastAct = 0
+
+    reelConn = RunService.Heartbeat:Connect(function()
+        -- Auto-terminate if GUI removed
+        if not fishGui or not fishGui.Parent or not fishGui.Enabled then
+            stopReel(); setState("IDLE"); return
+        end
+
+        local now       = tick()
+        local dz, gap   = reelParams()
+        if now - lastAct < gap then return end
+
+        -- Locate control bar and target zone (search multiple possible names)
+        local bar = seek(fishGui, "player", "indicator", "cursor", "bar", "catch", "control")
+        local tgt = seek(fishGui, "target", "zone", "fish", "goal", "marker")
+
+        if not (bar and tgt) then return end
+        if not bar:IsA("GuiObject") or not tgt:IsA("GuiObject") then return end
+
+        local barY  = bar.AbsolutePosition.Y + bar.AbsoluteSize.Y / 2
+        local tgtY  = tgt.AbsolutePosition.Y + tgt.AbsoluteSize.Y / 2
+        local half  = tgt.AbsoluteSize.Y / 2 * (1 - dz)
+        local cx    = workspace.CurrentCamera.ViewportSize.X / 2 + (math.random() - 0.5) * 4
+
+        if barY > tgtY + half then
+            mpress(Vector2.new(cx, 0))     -- bar below → hold (bar rises)
+            lastAct = now
+        elseif barY < tgtY - half then
+            mrelease(Vector2.new(cx, 0))   -- bar above → release (bar falls)
+            lastAct = now
+        end
+        -- Inside deadzone → do nothing (looks human)
+    end)
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  FISHING — SHAKE WATCHER
+-- ══════════════════════════════════════════════════════════════
+local shakeConn
+local function startShakeWatch()
+    if shakeConn then shakeConn:Disconnect() end
+    shakeConn = gui.DescendantAdded:Connect(function(v)
+        if not cfg.AutoShake then return end
+        if not (v:IsA("TextButton") or v:IsA("ImageButton")) then return end
+        local n = v.Name:lower()
+        if n:find("shake") or n:find("prompt") or n:find("click") then
+            task.delay(0.04 + math.random() * 0.08, function()
+                if not v or not v.Parent then return end
+                local abs = v.AbsolutePosition
+                local siz = v.AbsoluteSize
+                pcall(mclick, Vector2.new(abs.X + siz.X/2, abs.Y + siz.Y/2))
+            end)
+        end
+    end)
+end
+
+local function stopShakeWatch()
+    if shakeConn then shakeConn:Disconnect(); shakeConn = nil end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  FISHING — GUI WATCHER  (uses ChildAdded, not DescendantAdded
+--  — monitors top-level ScreenGuis, which is the common pattern
+--  Fisch uses for its fishing minigame)
+-- ══════════════════════════════════════════════════════════════
+local function isFishGui(name)
+    name = name:lower()
+    return name:find("fish")     or name:find("reel")
+        or name:find("minigame") or name:find("catch")
+        or name:find("hook")     or name:find("control")
+end
+
+gui.ChildAdded:Connect(function(g)
+    if not g:IsA("ScreenGui") or not isFishGui(g.Name) then return end
+    jw(0.12)
+    setState("REELING")
+    if cfg.AutoReel then startReel(g) end
+end)
+
+gui.ChildRemoved:Connect(function(g)
+    if not g:IsA("ScreenGui") or not isFishGui(g.Name) then return end
+    stopReel()
+    jw(cfg.PostCatch, 0.15)
+    setState("IDLE")
+end)
+
+-- ══════════════════════════════════════════════════════════════
+--  FISHING — MAIN CAST LOOP
+-- ══════════════════════════════════════════════════════════════
+task.spawn(function()
+    while true do
+        jw(0.4, 0.15)
+        if not cfg.AutoCast then continue end
+
+        refresh()
+        if not char or not hum or hum.Health <= 0 then jw(2); continue end
+
+        if not getEquipped() then
+            equipFirst()
+            jw(0.5)
+            continue
+        end
+
+        if State == "IDLE" then
+            jw(0.35, 0.20)
+            task.spawn(doCast)
+
+        elseif State == "WAITING" then
+            -- Jittered timeout: 30-37 seconds (randomised to avoid patterns)
+            if tick() - waitStart > cfg.WaitTimeout + math.random() * 7 then
+                setState("IDLE")
+            end
+        end
+    end
+end)
+
+-- ══════════════════════════════════════════════════════════════
+--  AUTO SELL
+-- ══════════════════════════════════════════════════════════════
+local lastSell = 0
+
+local function findSellPrompt()
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("ProximityPrompt") then
+            local n = v.Name:lower()
+            if n:find("sell") or n:find("shop") or n:find("merchant") or n:find("vendor") then
+                return v
+            end
+        end
+    end
+    -- Fallback: look for a part named sell/shop
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("BasePart") then
+            local n = v.Name:lower()
+            if n:find("sell") or n:find("merchant") then
+                return v
+            end
+        end
+    end
+end
+
+local function tryAutoSell()
+    refresh()
+    if not char or not hum then return false end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+
+    local prompt = findSellPrompt()
+    if not prompt then
+        notify("Auto Sell", "⚠ No sell NPC found", 4)
+        return false
+    end
+
+    -- Teleport near the NPC
+    local npcPart = prompt:IsA("ProximityPrompt")
+        and (prompt.Parent:IsA("BasePart") and prompt.Parent
+             or prompt.Parent:FindFirstChildWhichIsA("BasePart"))
+        or (prompt:IsA("BasePart") and prompt)
+
+    if npcPart then
+        root.CFrame = CFrame.new(npcPart.Position + Vector3.new(0, 3, 4))
+        jw(0.5)
+    end
+
+    -- Fire the proximity prompt
+    if prompt:IsA("ProximityPrompt") then
+        pcall(fireproximityprompt, prompt)
+        jw(0.8)
+    end
+
+    return true
+end
+
+task.spawn(function()
+    while true do
+        jw(5, 0.10)
+        if not cfg.AutoSell then continue end
+        if tick() - lastSell < cfg.SellInterval then continue end
+
+        local prevState = State
+        setState("SELLING")
+        stopReel()
+
+        local ok = tryAutoSell()
+        if ok then
+            notify("Auto Sell", "✅ Fish sold!")
+        end
+        lastSell = tick()
+        setState("IDLE")
+    end
+end)
+
+-- ══════════════════════════════════════════════════════════════
+--  TELEPORT  —  ROWBOAT METHOD
+--  Steps: find rod → find/place rowboat → find seat → sit → verify → teleport
+--  Any failure: stop entirely, disable, wait for user.
+-- ══════════════════════════════════════════════════════════════
+local teleLocations = {
+    Moosewood      = Vector3.new( 128,  3,  -68),
+    Desolate_Shore = Vector3.new(-312,  3,  245),
+    Roslit_Bay     = Vector3.new( 410,  3, -130),
+    Forsaken_Shore = Vector3.new( 620,  3,  310),
+    Shipwreck_Atol = Vector3.new(-185,  3,  580),
+    Deep_Ocean     = Vector3.new(  50, -40, 900),
+}
+
+local teleLocNames = {}
+for k in pairs(teleLocations) do teleLocNames[#teleLocNames+1] = k end
+table.sort(teleLocNames)
+
+local teleporting = false
+
+local function abortTele(reason, teleToggle)
+    teleporting = false
+    notify("Teleport", "⛔ " .. reason, 5)
+    -- Disable the teleport toggle so the user must re-enable manually
+    if teleToggle then pcall(function() teleToggle:SetValue(false) end) end
+    cfg.AutoCast = false  -- pause fishing too
+end
+
+local function findRowboat()
+    -- Check backpack first (tool form)
+    local bp = lp:FindFirstChild("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") then
+                local n = t.Name:lower()
+                if n:find("row") or n:find("boat") or n:find("vessel") then
+                    return t, "tool"
+                end
+            end
+        end
+    end
+    -- Check workspace (already-placed model)
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("Model") then
+            local n = v.Name:lower()
+            if n:find("rowboat") or n:find("row_boat") or n:find("boat") then
+                -- Make sure it has a seat
+                if v:FindFirstChildWhichIsA("Seat") or v:FindFirstChildWhichIsA("VehicleSeat") then
+                    return v, "model"
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function findSeat(model)
+    return model:FindFirstChildWhichIsA("VehicleSeat", true)
+        or model:FindFirstChildWhichIsA("Seat", true)
+end
+
+local function doRowboatTeleport(locationName, teleToggle)
+    if teleporting then return end
+    teleporting = true
+
+    local target = teleLocations[locationName]
+    if not target then
+        return abortTele("Unknown location: " .. tostring(locationName), teleToggle)
+    end
+
+    refresh()
+    if not char or not hum then
+        return abortTele("No character", teleToggle)
+    end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return abortTele("No HumanoidRootPart", teleToggle) end
+
+    -- ── Step 1: Locate Rowboat ────────────────────────────────
+    notify("Teleport", "🚣 Searching for Rowboat...", 3)
+    local boat, btype = findRowboat()
+
+    if not boat then
+        return abortTele("No Rowboat found in backpack or world. Stopping.", teleToggle)
+    end
+
+    -- ── Step 2: Equip + activate if it's a tool ───────────────
+    if btype == "tool" then
+        pcall(hum.EquipTool, hum, boat)
+        jw(0.6)
+
+        -- Activate tool to place it (simulate LMB click on water)
+        local vp = workspace.CurrentCamera.ViewportSize
+        mclick(Vector2.new(vp.X/2, vp.Y * 0.60))
+        jw(1.8)
+
+        -- Re-find the placed model
+        boat, btype = findRowboat()
+        if not boat or btype ~= "model" then
+            return abortTele("Rowboat could not be placed. Stopping.", teleToggle)
+        end
+    end
+
+    -- ── Step 3: Find seat ─────────────────────────────────────
+    local seat = findSeat(boat)
+    if not seat then
+        return abortTele("No seat found in Rowboat. Stopping.", teleToggle)
+    end
+
+    -- ── Step 4: Move near seat + sit ──────────────────────────
+    root.CFrame = seat.CFrame * CFrame.new(0, 2.5, 0)
+    jw(0.35)
+    pcall(seat.Sit, seat, hum)
+    jw(0.90)
+
+    -- ── Step 5: Verify seated ─────────────────────────────────
+    if not hum.SeatPart or hum.SeatPart ~= seat then
+        return abortTele("Failed to sit in Rowboat. Stopping.", teleToggle)
+    end
+
+    notify("Teleport", "🚣 Seated! Warping to " .. locationName .. "...", 3)
+    jw(0.45)
+
+    -- ── Step 6: Teleport the boat (and player stays inside) ───
+    if boat.PrimaryPart then
+        pcall(boat.SetPrimaryPartCFrame, boat, CFrame.new(target))
+    else
+        root.CFrame = CFrame.new(target + Vector3.new(0, 4, 0))
+    end
+
+    jw(0.5)
+    teleporting = false
+    notify("Teleport", "✅ Arrived at " .. locationName .. "!", 4)
+end
+
+local function doDirectTeleport(locationName)
+    local target = teleLocations[locationName]
+    if not target then
+        notify("Teleport", "⚠ Unknown location", 3); return
+    end
+    refresh()
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then notify("Teleport", "⚠ No character", 3); return end
+    root.CFrame = CFrame.new(target + Vector3.new(0, 5, 0))
+    notify("Teleport", "✅ Warped to " .. locationName, 3)
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  BUILD  OBSIDIAN  UI
+-- ══════════════════════════════════════════════════════════════
+local Window = Library:CreateWindow({
+    Title         = "Fishy Hub",
+    Footer        = "v2.0  |  Fisch",
+    ToggleKeybind = Enum.KeyCode.RightControl,
+    Center        = true,
+    AutoShow      = true,
+})
+
+-- ── Tabs ────────────────────────────────────────────────────
+local TabFish  = Window:AddTab("Fishing",   "fish")
+local TabSell  = Window:AddTab("Sell",      "dollar-sign")
+local TabTele  = Window:AddTab("Teleport",  "map-pin")
+local TabMisc  = Window:AddTab("Misc",      "settings")
+
+-- ════════════════════════════════════════════════════════════
+--  FISHING  TAB
+-- ════════════════════════════════════════════════════════════
+do
+    local Left  = TabFish:AddLeftGroupbox("Auto Fish")
+    local Right = TabFish:AddRightGroupbox("Settings")
+
+    -- ── Toggles ─────────────────────────────────────────────
+    Left:AddToggle("AutoCast", {
+        Text    = "Auto Cast",
+        Default = false,
+        Tooltip = "Automatically casts the rod when idle",
+        Callback = function(v)
+            cfg.AutoCast = v
+        end,
+    })
+
+    Left:AddToggle("AutoReel", {
+        Text    = "Auto Reel",
+        Default = false,
+        Tooltip = "Keeps the control bar in the target zone automatically",
+        Callback = function(v)
+            cfg.AutoReel = v
+            if not v then stopReel() end
+        end,
+    })
+
+    Left:AddToggle("AutoShake", {
+        Text    = "Auto Shake",
+        Default = false,
+        Tooltip = "Clicks Shake prompts to speed up bite rate",
+        Callback = function(v)
+            cfg.AutoShake = v
+            if v then startShakeWatch() else stopShakeWatch() end
+        end,
+    })
+
+    Left:AddDivider()
+
+    Left:AddToggle("InstCatch", {
+        Text    = "Instance Catch",
+        Default = false,
+        Tooltip = "Monitors for new fish instances (4-second internal delay, cannot be changed)",
+        Callback = function(v)
+            cfg.InstCatch = v
+            if v then G.startInstCatch() end
+        end,
+    })
+
+    Left:AddLabel({
+        Text     = "⚠ Instance Catch has a hardcoded 4s delay for stealth.",
+        DoesWrap = true,
+    })
+
+    -- ── Settings sliders ────────────────────────────────────
+
+    -- Reel Speed Changer (resilient)
+    Right:AddSlider("ReelSpeed", {
+        Text     = "Reel Speed",
+        Default  = 50,
+        Min      = 1,
+        Max      = 100,
+        Rounding = 0,
+        Suffix   = "%",
+        Tooltip  = "1 = patient & human-like | 100 = max aggression.\n"
+                .. "Controls deadzone and input rate simultaneously.",
+        Callback = function(v)
+            cfg.ReelSpeed = v
+        end,
+    })
+
+    Right:AddDivider()
+
+    Right:AddSlider("CastPower", {
+        Text     = "Cast Power",
+        Default  = 55,
+        Min      = 10,
+        Max      = 100,
+        Rounding = 0,
+        Suffix   = "%",
+        Tooltip  = "How long LMB is held when casting (10=short, 100=max distance)",
+        Callback = function(v)
+            -- Map 10-100 → ~0.3s-2.5s hold time
+            cfg.CastPower = 0.30 + (v / 100) * 2.20
+        end,
+    })
+
+    Right:AddSlider("PostCatch", {
+        Text     = "Post-Catch Delay",
+        Default  = 20,
+        Min      = 5,
+        Max      = 60,
+        Rounding = 0,
+        Suffix   = "×0.1s",
+        Tooltip  = "Pause after catching before the next cast",
+        Callback = function(v)
+            cfg.PostCatch = v * 0.10
+        end,
+    })
+
+    Right:AddSlider("WaitTimeout", {
+        Text     = "Bite Timeout",
+        Default  = 30,
+        Min      = 10,
+        Max      = 90,
+        Rounding = 0,
+        Suffix   = "s",
+        Tooltip  = "Recast if no bite occurs within this many seconds",
+        Callback = function(v)
+            cfg.WaitTimeout = v
+        end,
+    })
+end
+
+-- ════════════════════════════════════════════════════════════
+--  SELL  TAB
+-- ════════════════════════════════════════════════════════════
+do
+    local Left  = TabSell:AddLeftGroupbox("Auto Sell")
+    local Right = TabSell:AddRightGroupbox("Manual")
+
+    Left:AddToggle("AutoSell", {
+        Text    = "Enable Auto Sell",
+        Default = false,
+        Tooltip = "Periodically teleports to the nearest sell NPC and sells all fish",
+        Callback = function(v)
+            cfg.AutoSell = v
+            if v then lastSell = 0 end   -- trigger sell soon
+        end,
+    })
+
+    Left:AddSlider("SellInterval", {
+        Text     = "Sell Interval",
+        Default  = 90,
+        Min      = 20,
+        Max      = 600,
+        Rounding = 0,
+        Suffix   = "s",
+        Tooltip  = "Seconds between automatic sell runs",
+        Callback = function(v)
+            cfg.SellInterval = v
+        end,
+    })
+
+    Left:AddLabel({
+        Text     = "Auto Sell briefly pauses fishing, sells, then resumes.",
+        DoesWrap = true,
+    })
+
+    Right:AddButton({
+        Text    = "Sell Now",
+        Tooltip = "Manually run a sell cycle immediately",
+        Func    = function()
+            task.spawn(function()
+                local ok = tryAutoSell()
+                if ok then
+                    notify("Auto Sell", "✅ Sold!")
+                    lastSell = tick()
+                end
+            end)
+        end,
+    })
+
+    Right:AddButton({
+        Text    = "Find Sell NPC",
+        Tooltip = "Prints the name of the first sell NPC found in workspace",
+        Func    = function()
+            local p = findSellPrompt()
+            if p then
+                notify("Sell NPC", "Found: " .. p.Name .. " → " .. p:GetFullName(), 5)
+            else
+                notify("Sell NPC", "⚠ No sell NPC found in workspace", 4)
+            end
+        end,
+    })
+end
+
+-- ════════════════════════════════════════════════════════════
+--  TELEPORT  TAB
+-- ════════════════════════════════════════════════════════════
+do
+    local Left  = TabTele:AddLeftGroupbox("Rowboat Teleport")
+    local Right = TabTele:AddRightGroupbox("Quick Teleport")
+
+    -- Destination dropdown
+    Left:AddDropdown("TeleLocation", {
+        Text     = "Destination",
+        Values   = teleLocNames,
+        Default  = 1,
+        Tooltip  = "Where to teleport",
+        Callback = function(v)
+            cfg.TeleLocation = v
+        end,
+    })
+
+    -- Rowboat teleport button (safe method)
+    local RowboatBtn = Left:AddButton({
+        Text    = "🚣 Teleport via Rowboat",
+        Tooltip = "Spawns Rowboat → sits → teleports. Stops on any failure.",
+        Func    = function()
+            task.spawn(function()
+                doRowboatTeleport(cfg.TeleLocation, nil)
+            end)
+        end,
+    })
+
+    Left:AddDivider()
+
+    Left:AddLabel({
+        Text     = "If ANY step fails (no boat, can't sit, etc.) the teleport stops "
+                .. "automatically. Re-press the button to try again.",
+        DoesWrap = true,
+    })
+
+    -- Direct (faster but more obvious)
+    Right:AddButton({
+        Text    = "✈ Direct Teleport",
+        Tooltip = "Skips Rowboat — faster but more detectable by anti-cheat.",
+        Risky   = true,
+        Func    = function()
+            doDirectTeleport(cfg.TeleLocation)
+        end,
+    })
+
+    Right:AddDivider()
+
+    -- Individual location buttons for quick access
+    Right:AddLabel("Quick warp buttons:")
+
+    for _, name in ipairs(teleLocNames) do
+        local n = name  -- capture
+        Right:AddButton({
+            Text    = "→ " .. name:gsub("_", " "),
+            Func    = function()
+                doDirectTeleport(n)
+            end,
+        })
+    end
+end
+
+-- ════════════════════════════════════════════════════════════
+--  MISC  TAB
+-- ════════════════════════════════════════════════════════════
+do
+    local Left  = TabMisc:AddLeftGroupbox("Control")
+    local Right = TabMisc:AddRightGroupbox("Debug")
+
+    Left:AddButton({
+        Text    = "Force Idle",
+        Tooltip = "Stops reeling and forces IDLE state",
+        Func    = function()
+            stopReel()
+            setState("IDLE")
+            notify("Control", "🔄 Forced IDLE")
+        end,
+    })
+
+    Left:AddButton({
+        Text    = "Reload Character",
+        Tooltip = "Respawns your character",
+        Risky   = true,
+        Func    = function()
+            lp:LoadCharacter()
+        end,
+    })
+
+    Left:AddDivider()
+
+    Left:AddLabel("Fishy Hub v2.0")
+    Left:AddLabel("Toggle UI: RightControl")
+    Left:AddLabel({
+        Text     = "Instance Catch delay: 4s (hardcoded, not shown in settings — intentional)",
+        DoesWrap = true,
+    })
+
+    Right:AddButton({
+        Text    = "Print Current State",
+        Func    = function()
+            notify(
+                "Debug",
+                ("State: %s | Reel: %s | Cast: %s | Sell: %s | LastCatch: %s"):format(
+                    State,
+                    tostring(cfg.AutoReel),
+                    tostring(cfg.AutoCast),
+                    tostring(cfg.AutoSell),
+                    G.lastCatch and tostring(G.lastCatch.inst.Name) or "none"
+                ),
+                6
+            )
+        end,
+    })
+
+    Right:AddButton({
+        Text    = "List Fishing GUIs",
+        Tooltip = "Prints all current ScreenGuis in PlayerGui",
+        Func    = function()
+            local names = {}
+            for _, g in ipairs(gui:GetChildren()) do
+                if g:IsA("ScreenGui") then
+                    names[#names+1] = g.Name .. (isFishGui(g.Name) and " ★" or "")
+                end
+            end
+            notify("GUIs", table.concat(names, ", "), 7)
+        end,
+    })
+
+    Right:AddButton({
+        Text    = "List Remotes (RS)",
+        Tooltip = "Prints RemoteEvents/Functions in ReplicatedStorage for debugging",
+        Func    = function()
+            local rs    = game:GetService("ReplicatedStorage")
+            local found = {}
+            for _, v in ipairs(rs:GetDescendants()) do
+                if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
+                    local n = v.Name:lower()
+                    if n:find("fish") or n:find("catch") or n:find("sell") or n:find("cast") then
+                        found[#found+1] = v.Name
+                    end
+                end
+            end
+            notify("Remotes", #found > 0 and table.concat(found, ", ") or "None found", 7)
+        end,
+    })
+end
+
+-- ── Boot notification ──────────────────────────────────────
+Library:Notify({
+    Title       = "Fishy Hub",
+    Description = "✅ Loaded!  Toggle: RightControl",
+    Time        = 5,
+})
+
+print("[FishyHub v2] Ready. Toggle UI: RightControl")
