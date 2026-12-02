@@ -1,13 +1,102 @@
 -- ================================================================
---   FISHY HUB  v2.0  |  Fisch (Roblox)
+--   FISHY HUB  v2.1  |  Fisch (Roblox)
 --   UI Library : Obsidian by deividcomsono
 --   Toggle UI  : RightControl
 -- ================================================================
 
--- ── Load Obsidian UI ────────────────────────────────────────────
-local Library = loadstring(game:HttpGet(
-    "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/Library.lua"
-))()
+-- ══════════════════════════════════════════════════════════════
+--  ROBUST LOADER  —  handles mobile executors + network errors
+-- ══════════════════════════════════════════════════════════════
+
+-- Step 1: Universal HTTP getter with executor fallbacks
+-- Delta / Fluxus / Arceus X / Hydrogen all expose slightly
+-- different APIs; we try every known one.
+local function tryGet(url)
+    -- game:HttpGet  (most executors, including Delta on mobile)
+    do
+        local ok, r = pcall(game.HttpGet, game, url, true)
+        if ok and type(r) == "string" and #r > 50 then return r end
+    end
+    -- http_request / request  (Synapse X, Krnl, some mobile)
+    for _, fn in ipairs({ _G.http_request, _G.request }) do
+        if type(fn) == "function" then
+            local ok, r = pcall(fn, { Url = url, Method = "GET" })
+            if ok and r and type(r.Body) == "string" and #r.Body > 50 then
+                return r.Body
+            end
+        end
+    end
+    -- Hydrogen / Fluxus mobile alternative
+    if type(fluxus) == "table" and type(fluxus.request) == "function" then
+        local ok, r = pcall(fluxus.request, { Url = url, Method = "GET" })
+        if ok and r and r.Body and #r.Body > 50 then return r.Body end
+    end
+    return nil, "All HTTP methods failed for: " .. url
+end
+
+-- Step 2: Safe loadstring — returns (module, nil) or (nil, errMsg)
+local function safeExec(src, label)
+    if not src or #src < 50 then
+        return nil, (label or "?") .. " → HTTP returned empty / nil"
+    end
+    -- Reject HTML error pages (CDN 404s, Cloudflare blocks, etc.)
+    if src:sub(1, 15):lower():find("<!doctype") or src:sub(1,6) == "<html>" then
+        return nil, (label or "?") .. " → CDN returned an HTML page (blocked?)"
+    end
+    local fn, compErr = loadstring(src)
+    if not fn then
+        return nil, (label or "?") .. " → Compile error: " .. tostring(compErr)
+    end
+    local ok, result = pcall(fn)
+    if not ok then
+        return nil, (label or "?") .. " → Runtime error: " .. tostring(result)
+    end
+    return result
+end
+
+-- Step 3: Try three mirrors in order
+local MIRRORS = {
+    "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/Library.lua",
+    "https://cdn.jsdelivr.net/gh/deividcomsono/Obsidian@main/Library.lua",
+    "https://raw.githubusercontent.com/yukvx/ObsidianUi/refs/heads/main/Library.lua",
+}
+
+local Library, lastErr
+for i, url in ipairs(MIRRORS) do
+    local src, getErr = tryGet(url)
+    if src then
+        local mod, execErr = safeExec(src, "Mirror " .. i)
+        if mod then
+            Library = mod
+            break
+        else
+            lastErr = execErr
+            warn("[FishyHub] Mirror " .. i .. " exec failed: " .. tostring(execErr))
+        end
+    else
+        lastErr = getErr or ("Mirror " .. i .. " HTTP failed")
+        warn("[FishyHub] " .. lastErr)
+    end
+end
+
+-- Step 4: Hard stop with visible feedback if everything failed
+if not Library then
+    -- Use Roblox's built-in notification as last resort (no executor needed)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title    = "Fishy Hub — LOAD FAILED",
+            Text     = "UI library could not load. Check executor HttpGet support.\n"
+                    .. tostring(lastErr),
+            Duration = 15,
+        })
+    end)
+    error("\n[FishyHub] ══ LOAD FAILED ══\n" .. tostring(lastErr)
+        .. "\n\nFix checklist:"
+        .. "\n 1. Executor must support HttpGet or http_request"
+        .. "\n 2. Disable any VPN / firewall that blocks raw.githubusercontent.com"
+        .. "\n 3. Try a different executor mirror or update your executor"
+    )
+end
 
 -- ── Services ────────────────────────────────────────────────────
 local Players          = game:GetService("Players")
